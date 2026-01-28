@@ -82,6 +82,53 @@ x_test = feature_extractor.transform(...)
 model.predict(...) # predict anomalies on given data
 ```
 
+## Using your own logs (custom datasets)
+
+Loglizer expects **log sequences** (sessions/windows) as input, where each instance is a list of `EventId`s
+(templates).
+
+### Option A (recommended to start): Instances CSV (one row per session/window)
+
+If you can produce a CSV like `demo/data_instances.csv`:
+
+- `SessionId,EventSequence`
+- `abc123,"['E1','E7','E7']"`
+
+you can load it via:
+
+```python
+(x_train, _), (x_test, _), df = dataloader.load_instances_csv(
+    "path/to/instances.csv",
+    id_col="SessionId",
+    seq_col="EventSequence",
+    split_type="sequential",
+    train_ratio=0.5,
+)
+```
+
+You can also run the included demo:
+
+```bash
+cd demo
+python custom_PCA_from_instances_demo.py
+```
+
+### Option B: Structured per-line CSV (group into sessions)
+
+If you have a Drain-style structured log CSV (one row per log line) with an `EventId` column and
+either a `SessionId` column or a session id embedded in `Content`, you can do:
+
+```python
+(x_train, _), (x_test, _), df = dataloader.load_structured_csv(
+    "path/to/structured.csv",
+    event_col="EventId",
+    content_col="Content",
+    session_col="SessionId",  # OR: session_id_regex=r"(?:traceId=)([A-Za-z0-9_-]+)"
+    split_type="sequential",
+    train_ratio=0.5,
+)
+```
+
 For more details, please follow [the demo](./docs/demo.md) in the docs to get started. Please note that all ML models are not magic, you need to figure out how to tune the parameters in order to make them work on your own data. 
 
 ## Benchmarking results 

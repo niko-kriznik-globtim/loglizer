@@ -11,6 +11,8 @@ import pandas as pd
 import os
 import numpy as np
 import re
+import ast
+import json
 from sklearn.utils import shuffle
 from collections import OrderedDict
 
@@ -141,6 +143,162 @@ def load_HDFS(log_file, label_file=None, window='session', train_ratio=0.5, spli
           .format(num_test, num_test_pos, num_test - num_test_pos))
 
     return (x_train, y_train), (x_test, y_test)
+
+def _parse_sequence_cell(val):
+    """Parse an EventSequence cell into a Python list.
+
+    Supports:
+    - python-literal list strings: "['E1', 'E2']"
+    - json list strings: ["E1","E2"]
+    - already-a-list
+    """
+    if val is None or (isinstance(val, float) and np.isnan(val)):
+        return []
+    if isinstance(val, list):
+        return val
+    if isinstance(val, (tuple, np.ndarray)):
+        return list(val)
+    if not isinstance(val, str):
+        return [str(val)]
+    s = val.strip()
+    if s == "":
+        return []
+    # Try Python literal first (matches the repo's save_csv format)
+    try:
+        parsed = ast.literal_eval(s)
+        if isinstance(parsed, list):
+            return parsed
+    except Exception:
+        pass
+    # Then JSON
+    try:
+        parsed = json.loads(s)
+        if isinstance(parsed, list):
+            return parsed
+    except Exception:
+        pass
+    # Fallback: split on whitespace/commas (best-effort)
+    return [t for t in re.split(r'[\s,]+', s) if t]
+
+def load_instances_csv(instances_file, id_col='BlockId', seq_col='EventSequence', label_col=None,
+                       train_ratio=0.5, split_type='sequential', save_csv=False):
+    """Load an *instances* CSV where each row is already a window/session.
+
+    This matches the format produced by load_HDFS(..., save_csv=True), e.g. demo/data_instances.csv:
+        BlockId,EventSequence
+        blk_...,"['E5','E22',...]"
+
+    Arguments
+    ---------
+        instances_file: str, path to instances CSV
+        id_col: str, instance/session identifier column name
+        seq_col: str, column that contains a list of EventIds (python literal or JSON)
+        label_col: str|None, optional label column. If provided, will return y_train/y_test.
+                  Labels should be 0/1 (or coercible to int).
+        train_ratio: float, train/test split ratio
+        split_type: 'sequential' or 'uniform'
+        save_csv: bool, if True, re-saves the normalized instances CSV to data_instances.csv
+
+    Returns
+    -------
+        If label_col is None:
+            (x_train, None), (x_test, None), data_df
+        Else:
+            (x_train, y_train), (x_test, y_test)
+    """
+    print('====== Input data summary ======')
+    print("Loading", instances_file)
+    data_df = pd.read_csv(instances_file, engine='c', na_filter=False, memory_map=True)
+    if id_col not in data_df.columns:
+        raise ValueError(f"instances_file missing id_col={id_col!r}. Columns={list(data_df.columns)}")
+    if seq_col not in data_df.columns:
+        raise ValueError(f"instances_file missing seq_col={seq_col!r}. Columns={list(data_df.columns)}")
+
+    data_df[seq_col] = data_df[seq_col].apply(_parse_sequence_cell)
+
+    if save_csv:
+        data_df[[id_col, seq_col] + ([label_col] if label_col else [])].to_csv('data_instances.csv', index=False)
+
+    if label_col is None:
+        x_data = data_df[seq_col].values
+        (x_train, _), (x_test, _) = _split_data(x_data, train_ratio=train_ratio, split_type=split_type)
+        print('Total: {} instances, train: {} instances, test: {} instances'.format(
+              x_data.shape[0], x_train.shape[0], x_test.shape[0]))
+        return (x_train, None), (x_test, None), data_df
+
+    y_data = data_df[label_col].astype(int).values
+    (x_train, y_train), (x_test, y_test) = _split_data(
+        data_df[seq_col].values, y_data, train_ratio, split_type
+    )
+    num_total = y_data.shape[0]
+    print('Total: {} instances, {} anomaly, {} normal'.format(num_total, y_data.sum(), num_total - y_data.sum()))
+    return (x_train, y_train), (x_test, y_test)
+
+def load_structured_csv(log_file, event_col='EventId', content_col='Content',
+                        session_col=None, session_id_regex=None,
+                        label_file=None, label_id_col=None, label_col='Label',
+                        label_positive_values=('Anomaly', 1, '1', True, 'true', 'True'),
+                        train_ratio=0.5, split_type='sequential', save_csv=False):
+    """Load a per-line structured log CSV and group into session instances.
+
+    Use this when you have a Drain-style structured CSV (one row per log line) and you want
+    to group lines into sessions/windows for Loglizer.
+
+    You must provide ONE of:
+    - session_col: a column containing session/request IDs
+    - session_id_regex: a regex applied to content_col; first capture group becomes session ID
+
+    If label_file is provided, it should map session IDs to labels.
+    """
+    print('====== Input data summary ======')
+    print("Loading", log_file)
+    struct_log = pd.read_csv(log_file, engine='c', na_filter=False, memory_map=True)
+    if event_col not in struct_log.columns:
+        raise ValueError(f"log_file missing event_col={event_col!r}. Columns={list(struct_log.columns)}")
+    if content_col not in struct_log.columns:
+        raise ValueError(f"log_file missing content_col={content_col!r}. Columns={list(struct_log.columns)}")
+
+    if session_col:
+        if session_col not in struct_log.columns:
+            raise ValueError(f"log_file missing session_col={session_col!r}. Columns={list(struct_log.columns)}")
+        struct_log['_SessionId'] = struct_log[session_col].astype(str)
+    elif session_id_regex:
+        pattern = re.compile(session_id_regex)
+        def _extract_session_id(s):
+            m = pattern.search(s)
+            return m.group(1) if m else None
+        struct_log['_SessionId'] = struct_log[content_col].astype(str).apply(_extract_session_id)
+        struct_log = struct_log[struct_log['_SessionId'].notna()]
+    else:
+        raise ValueError("Provide session_col or session_id_regex to group structured logs into sessions.")
+
+    # Preserve original order in file for each session
+    grouped = struct_log.groupby('_SessionId', sort=False)[event_col].apply(list)
+    data_df = pd.DataFrame({'SessionId': grouped.index, 'EventSequence': grouped.values})
+
+    if label_file:
+        label_df = pd.read_csv(label_file, engine='c', na_filter=False, memory_map=True)
+        if label_id_col is None:
+            label_id_col = 'SessionId'
+        if label_id_col not in label_df.columns or label_col not in label_df.columns:
+            raise ValueError(f"label_file must contain {label_id_col!r} and {label_col!r}. Columns={list(label_df.columns)}")
+        label_map = dict(zip(label_df[label_id_col].astype(str), label_df[label_col]))
+        def _to01(v):
+            return 1 if v in label_positive_values else 0
+        data_df['Label'] = data_df['SessionId'].astype(str).map(label_map).apply(_to01)
+        (x_train, y_train), (x_test, y_test) = _split_data(
+            data_df['EventSequence'].values, data_df['Label'].values, train_ratio, split_type
+        )
+        return (x_train, y_train), (x_test, y_test)
+
+    if save_csv:
+        data_df.to_csv('data_instances.csv', index=False)
+
+    x_data = data_df['EventSequence'].values
+    (x_train, _), (x_test, _) = _split_data(x_data, train_ratio=train_ratio, split_type=split_type)
+    print('Total: {} instances, train: {} instances, test: {} instances'.format(
+          x_data.shape[0], x_train.shape[0], x_test.shape[0]))
+    return (x_train, None), (x_test, None), data_df
 
 def slice_hdfs(x, y, window_size):
     results_data = []

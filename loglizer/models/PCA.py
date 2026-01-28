@@ -86,15 +86,26 @@ class PCA(object):
                                                1.0 / h0)
         print('SPE threshold: {}\n'.format(self.threshold))
 
+    def decision_function(self, X):
+        """Compute anomaly scores for each instance.
+
+        For PCA in Loglizer, the anomaly score is the Squared Prediction Error (SPE),
+        i.e., the squared norm of the residual after projecting onto the abnormal space.
+
+        Returns
+        -------
+        scores : ndarray of shape (num_instances,)
+            Larger scores indicate more anomalous instances.
+        """
+        assert self.proj_C is not None, 'PCA model needs to be trained before scoring.'
+        # Residual vectors in abnormal space: (N, D) = (N, D) @ (D, D)
+        Y = np.dot(X, self.proj_C.T)
+        return np.sum(Y * Y, axis=1)
+
     def predict(self, X):
         assert self.proj_C is not None, 'PCA model needs to be trained before prediction.'
-        y_pred = np.zeros(X.shape[0])
-        for i in range(X.shape[0]):
-            y_a = np.dot(self.proj_C, X[i, :])
-            SPE = np.dot(y_a, y_a)
-            if SPE > self.threshold:
-                y_pred[i] = 1
-        return y_pred
+        scores = self.decision_function(X)
+        return (scores > self.threshold).astype(int)
 
     def evaluate(self, X, y_true):
         print('====== Evaluation summary ======')
